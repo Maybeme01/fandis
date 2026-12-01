@@ -19,7 +19,9 @@ const BODY_CALM = "fc-gf-calm";
 const SETTINGS_PATH = "plugins.GameFocus";
 
 export const settings = definePluginSettings({
-    enabled: {
+    // ⚠️ لا تسمِّه "enabled" — هذا الاسم محجوز لعلم تفعيل الإضافة نفسها
+    // (plugins.GameFocus.enabled)، فتضارب الأسماء كان يفعّل الوضع دائماً.
+    active: {
         type: OptionType.BOOLEAN,
         description: t("تفعيل وضع اللعب من شريط الأدوات", "Enable Game Focus from the toolbar"),
         default: false
@@ -51,7 +53,7 @@ function pauseMedia() {
 }
 
 function syncMediaTimer() {
-    const want = settings.store.enabled && settings.store.stopMedia;
+    const want = settings.store.active && settings.store.stopMedia;
     if (want && !mediaTimer) {
         pauseMedia();
         mediaTimer = setInterval(pauseMedia, 2500);
@@ -62,13 +64,13 @@ function syncMediaTimer() {
 }
 
 function apply() {
-    const { enabled, hideLists, killMotion } = settings.store;
+    const { active, hideLists, killMotion } = settings.store;
     const body = document.body;
     if (!body) return;
 
-    body.classList.toggle(BODY_ON, !!enabled);
-    body.classList.toggle(BODY_LISTS, !!(enabled && hideLists));
-    body.classList.toggle(BODY_CALM, !!(enabled && killMotion));
+    body.classList.toggle(BODY_ON, !!active);
+    body.classList.toggle(BODY_LISTS, !!(active && hideLists));
+    body.classList.toggle(BODY_CALM, !!(active && killMotion));
 
     syncMediaTimer();
 }
@@ -86,8 +88,8 @@ function GamepadIcon() {
 }
 
 function FocusButton() {
-    const store = useSettings(["plugins.GameFocus.enabled"]);
-    const enabled = !!store.plugins?.GameFocus?.enabled;
+    const store = useSettings(["plugins.GameFocus.active"]);
+    const enabled = !!store.plugins?.GameFocus?.active;
 
     return (
         <HeaderBarButton
@@ -96,7 +98,7 @@ function FocusButton() {
                 ? t("وضع اللعب مفعّل — انقر للخروج", "Game Focus is on — click to exit")
                 : t("وضع اللعب — إظهار الروم والشات فقط", "Game Focus — show only the room and its chat")}
             selected={enabled}
-            onClick={() => { settings.store.enabled = !settings.store.enabled; }}
+            onClick={() => { settings.store.active = !settings.store.active; }}
         />
     );
 }

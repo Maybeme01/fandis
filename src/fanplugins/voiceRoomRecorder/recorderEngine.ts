@@ -29,6 +29,151 @@ const getNative = (): NativeType | undefined => {
 const SpeakingStore = findStoreLazy("SpeakingStore");
 const getDesktopSources = findByCodeLazy("desktop sources");
 
+// AudioWorklet processor: runs on the audio rendering thread, so Discord
+// main-thread jank (React renders, canvas draws, MediaRecorder) cannot starve
+// it — the old ScriptProcessorNode ran on the main thread and chopped audio.
+const LOOPBACK_WORKLET_SOURCE = `
+class FanCordLoopbackProcessor extends AudioWorkletProcessor {
+    constructor() {
+        super();
+        this.deviceRate = 48000;
+        this.ctxRate = sampleRate;
+        this.ringFrames = Math.max(96000, this.deviceRate * 4);
+        this.ringL = new Float32Array(this.ringFrames);
+        this.ringR = new Float32Array(this.ringFrames);
+        this.writeHead = 0;
+        this.readPos = 0;
+        this.available = 0;
+        this.isPlaying = false;
+        this.targetFrames = Math.floor(this.deviceRate * 0.20);
+        this.maxFrames = Math.floor(this.deviceRate * 0.60);
+
+        this.port.onmessage = e => {
+            const msg = e.data;
+            if (msg && msg.type === "config") {
+                const newRate = msg.deviceSampleRate || 48000;
+                if (newRate !== this.deviceRate) {
+                    this.deviceRate = newRate;
+                    this.ringFrames = Math.max(96000, this.deviceRate * 4);
+                    this.ringL = new Float32Array(this.ringFrames);
+                    this.ringR = new Float32Array(this.ringFrames);
+                    this.writeHead = 0;
+                    this.readPos = 0;
+                    this.available = 0;
+                    this.isPlaying = false;
+                }
+                this.targetFrames = Math.floor(this.deviceRate * 0.20);
+                this.maxFrames = Math.floor(this.deviceRate * 0.60);
+                return;
+            }
+            const floats = msg;
+            if (!floats || !floats.length) return;
+            const frameCount = floats.length >> 1;
+            for (let f = 0; f < frameCount; f++) {
+                let l = floats[f * 2];
+                let r = floats[f * 2 + 1];
+                if (!Number.isFinite(l)) l = 0;
+                else if (l > 1.0) l = 1.0;
+                else if (l < -1.0) l = -1.0;
+                if (!Number.isFinite(r)) r = 0;
+                else if (r > 1.0) r = 1.0;
+                else if (r < -1.0) r = -1.0;
+
+                this.ringL[this.writeHead] = l;
+                this.ringR[this.writeHead] = r;
+                this.writeHead = (this.writeHead + 1) % this.ringFrames;
+
+                if (this.available < this.ringFrames) {
+                    this.available++;
+                } else {
+                    this.readPos = (this.readPos + 1) % this.ringFrames;
+                }
+            }
+        };
+    }
+
+    process(inputs, outputs) {
+        const out = outputs[0];
+        if (!out || !out.length) return true;
+        const outL = out[0];
+        const outR = out.length > 1 ? out[1] : out[0];
+        const neededOut = outL.length;
+        const ratio = this.deviceRate / this.ctxRate;
+
+        // Initial pre-roll buffering
+        if (!this.isPlaying) {
+            if (this.available >= this.targetFrames) {
+                this.isPlaying = true;
+                this.readPos = (this.writeHead - this.available + this.ringFrames) % this.ringFrames;
+            } else {
+                outL.fill(0);
+                if (outR !== outL) outR.fill(0);
+                return true;
+            }
+        }
+
+        // Overrun protection (drop excess down to target)
+        if (this.available > this.maxFrames) {
+            const drop = this.available - this.targetFrames;
+            this.readPos = (this.readPos + drop) % this.ringFrames;
+            this.available = this.targetFrames;
+        }
+
+        // Clock drift control (adjust read speed ±2%)
+        const diff = this.available - this.targetFrames;
+        const speedFactor = 1.0 + Math.max(-0.02, Math.min(0.02, (diff / this.targetFrames) * 0.05));
+        const speed = ratio * speedFactor;
+        const neededFrames = neededOut * speed;
+
+        // Underrun: output what we have with a fade, zeros for the rest,
+        // and keep playing — resumes instantly when data arrives (no re-buffer gap)
+        if (this.available < neededFrames) {
+            const canRead = Math.max(0, Math.min(neededOut, Math.floor(this.available / speed)));
+            for (let i = 0; i < canRead; i++) {
+                const pos = this.readPos;
+                const idx0 = Math.floor(pos) % this.ringFrames;
+                const idx1 = (idx0 + 1) % this.ringFrames;
+                const frac = pos - Math.floor(pos);
+                const fade = canRead > 0 ? 1.0 - (i / canRead) : 0;
+
+                outL[i] = (this.ringL[idx0] * (1 - frac) + this.ringL[idx1] * frac) * fade;
+                if (outR !== outL) {
+                    outR[i] = (this.ringR[idx0] * (1 - frac) + this.ringR[idx1] * frac) * fade;
+                }
+
+                this.readPos = (this.readPos + speed) % this.ringFrames;
+            }
+            for (let i = canRead; i < neededOut; i++) {
+                outL[i] = 0;
+                if (outR !== outL) outR[i] = 0;
+            }
+            this.available = Math.max(0, this.available - neededFrames);
+            return true;
+        }
+
+        // Continuous unbroken playback
+        for (let i = 0; i < neededOut; i++) {
+            const pos = this.readPos;
+            const idx0 = Math.floor(pos) % this.ringFrames;
+            const idx1 = (idx0 + 1) % this.ringFrames;
+            const frac = pos - Math.floor(pos);
+
+            outL[i] = this.ringL[idx0] * (1 - frac) + this.ringL[idx1] * frac;
+            if (outR !== outL) {
+                outR[i] = this.ringR[idx0] * (1 - frac) + this.ringR[idx1] * frac;
+            }
+
+            this.readPos = (this.readPos + speed) % this.ringFrames;
+        }
+
+        this.available -= neededFrames;
+        if (this.available < 0) this.available = 0;
+        return true;
+    }
+}
+registerProcessor("fancord-loopback", FanCordLoopbackProcessor);
+`;
+
 class VoiceRecorderEngine {
     private recording = false;
     private paused = false;
@@ -51,6 +196,7 @@ class VoiceRecorderEngine {
     private systemStreams: MediaStream[] = [];
     private loopbackAbortController: AbortController | null = null;
     private loopbackScriptNode: ScriptProcessorNode | null = null;
+    private loopbackWorkletNode: AudioWorkletNode | null = null;
     private silenceSource: ConstantSourceNode | null = null;
 
     private mediaRecorder: MediaRecorder | null = null;
@@ -533,6 +679,112 @@ class VoiceRecorderEngine {
     ) {
         if (!this.audioCtx) return;
 
+        // AudioWorklet runs on the audio thread — immune to main-thread jank.
+        // Fall back to the legacy ScriptProcessorNode path if unavailable.
+        if (this.audioCtx.audioWorklet) {
+            void this.startLoopbackWorklet(port, deviceSampleRate, dest).then(ok => {
+                if (!ok && this.recording) {
+                    this.startLoopbackAudioPipelineLegacy(port, deviceSampleRate, dest);
+                }
+            });
+            return;
+        }
+        this.startLoopbackAudioPipelineLegacy(port, deviceSampleRate, dest);
+    }
+
+    private async startLoopbackWorklet(
+        port: number,
+        deviceSampleRate: number,
+        dest: MediaStreamAudioDestinationNode
+    ): Promise<boolean> {
+        const ctx = this.audioCtx;
+        if (!ctx?.audioWorklet) return false;
+
+        try {
+            const blobUrl = URL.createObjectURL(new Blob([LOOPBACK_WORKLET_SOURCE], { type: "text/javascript" }));
+            try {
+                await ctx.audioWorklet.addModule(blobUrl);
+            } finally {
+                URL.revokeObjectURL(blobUrl);
+            }
+        } catch (err) {
+            console.warn("[VoiceRoomRecorder] AudioWorklet unavailable, falling back:", err);
+            return false;
+        }
+
+        let node: AudioWorkletNode;
+        try {
+            node = new AudioWorkletNode(ctx, "fancord-loopback", {
+                numberOfInputs: 0,
+                numberOfOutputs: 1,
+                outputChannelCount: [2]
+            });
+        } catch (err) {
+            console.warn("[VoiceRoomRecorder] AudioWorkletNode failed, falling back:", err);
+            return false;
+        }
+
+        this.loopbackWorkletNode = node;
+        node.port.postMessage({ type: "config", deviceSampleRate });
+
+        this.loopbackAbortController = new AbortController();
+        const { signal } = this.loopbackAbortController;
+
+        // Stream raw stereo Float32 PCM from the helper and hand it to the worklet
+        void (async () => {
+            try {
+                const resp = await fetch(`http://127.0.0.1:${port}/audio`, { signal });
+                const reader = resp.body?.getReader();
+                if (!reader) return;
+
+                let remainder = new Uint8Array(0);
+                while (this.recording && !signal.aborted) {
+                    const { value, done } = await reader.read();
+                    if (done || !value) break;
+
+                    let chunk = value;
+                    if (remainder.length > 0) {
+                        const merged = new Uint8Array(remainder.length + value.length);
+                        merged.set(remainder, 0);
+                        merged.set(value, remainder.length);
+                        chunk = merged;
+                        remainder = new Uint8Array(0);
+                    }
+
+                    const unaligned = chunk.length % 8;
+                    if (unaligned > 0) {
+                        remainder = chunk.slice(chunk.length - unaligned);
+                        chunk = chunk.subarray(0, chunk.length - unaligned);
+                    }
+
+                    if (chunk.length >= 8) {
+                        const floats = (chunk.byteOffset % 4 === 0)
+                            ? new Float32Array(chunk.buffer, chunk.byteOffset, chunk.byteLength / 4)
+                            : new Float32Array(chunk.slice().buffer, 0, chunk.byteLength / 4);
+                        try {
+                            node.port.postMessage(floats);
+                        } catch {}
+                    }
+                }
+            } catch (err) {
+                console.warn("[VoiceRoomRecorder] Loopback stream stopped:", err);
+            }
+        })();
+
+        const roomGain = ctx.createGain();
+        roomGain.gain.value = 1.0;
+        node.connect(roomGain);
+        roomGain.connect(dest);
+        return true;
+    }
+
+    private startLoopbackAudioPipelineLegacy(
+        port: number,
+        deviceSampleRate: number,
+        dest: MediaStreamAudioDestinationNode
+    ) {
+        if (!this.audioCtx) return;
+
         const ctxSampleRate = this.audioCtx.sampleRate || 48000;
         const resampleRatio = deviceSampleRate / ctxSampleRate;
 
@@ -828,6 +1080,14 @@ class VoiceRecorderEngine {
                 if (this.loopbackScriptNode) {
                     try { this.loopbackScriptNode.disconnect(); } catch {}
                     this.loopbackScriptNode = null;
+                }
+                if (this.loopbackWorkletNode) {
+                    try {
+                        this.loopbackWorkletNode.port.onmessage = null;
+                        this.loopbackWorkletNode.port.close();
+                        this.loopbackWorkletNode.disconnect();
+                    } catch {}
+                    this.loopbackWorkletNode = null;
                 }
 
                 if (this.silenceSource) {
