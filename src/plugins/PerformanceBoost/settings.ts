@@ -20,6 +20,13 @@ export const settings = definePluginSettings({
         description: "Enable performance / game mode (also disables other plugins except essentials and your exceptions; requires a restart)",
         onChange: handleGameModeChange
     },
+    // الوضع الخفيف الافتراضي: نفس تحسينات gameMode للواجهة (حركات/صور/رسائل مدمجة/إيقاف
+    // GIF) لكن بلا تعطيل إضافات وبلا أولويات/عتاد — فيأتي كل مستخدم جديد بديالكورد خفيف.
+    // restartNeeded لأن التطبيق يحدث في start() ويحتاج دورة كاملة للعكس الصحيح.
+    liteMode: {
+        type: OptionType.BOOLEAN, default: true, restartNeeded: true,
+        description: "Light Discord by default: disables animations, compacts messages, stops GIF autoplay and lazy-loads images — without disabling plugins"
+    },
     // زرّ الاستثناءات: اختيار الإضافات التي تبقى مُفعّلة عند تفعيل وضع الأداء (يُرسَم داخل المكوّن).
     pluginManager: {
         type: OptionType.COMPONENT,

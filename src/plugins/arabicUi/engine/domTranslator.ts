@@ -142,7 +142,7 @@ function translateElementAttrs(el: Element) {
         const val = el.getAttribute(attr);
         if (!val) continue;
         const ar = translateText(val, el);
-        if (ar != null) el.setAttribute(attr, ar);
+        if (ar != null && ar !== val) el.setAttribute(attr, ar);
     }
 }
 
@@ -151,7 +151,7 @@ function walk(node: Node) {
         const parent = (node as Text).parentElement;
         if (shouldSkip(parent)) return;
         const ar = translateText(node.nodeValue ?? "", parent);
-        if (ar != null) node.nodeValue = ar;
+        if (ar != null && ar !== node.nodeValue) node.nodeValue = ar;
         return;
     }
 
@@ -160,7 +160,8 @@ function walk(node: Node) {
     if (shouldSkip(el)) return;
 
     translateElementAttrs(el);
-    for (const child of Array.from(node.childNodes))
+    // NodeList is iterable — no need to materialize an array per element.
+    for (const child of node.childNodes)
         walk(child);
 }
 

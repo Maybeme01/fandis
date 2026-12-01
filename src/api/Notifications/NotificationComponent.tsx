@@ -60,6 +60,8 @@ export default ErrorBoundary.wrap(function NotificationComponent({
             pause.current = null;
         }
 
+        // 50ms is plenty for a progress bar — 10ms forced ~100 React
+        // re-renders per second for the whole lifetime of every notification.
         const intervalId = setInterval(() => {
             const elapsedNow = Date.now() - start.current;
             if (elapsedNow >= timeout) {
@@ -67,7 +69,7 @@ export default ErrorBoundary.wrap(function NotificationComponent({
             } else {
                 setElapsed(elapsedNow);
             }
-        }, 10);
+        }, 50);
 
         return () => clearInterval(intervalId);
     }, [timeout, isHover, permanent]);

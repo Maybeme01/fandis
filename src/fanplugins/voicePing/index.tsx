@@ -6,6 +6,7 @@
 
 import { definePluginSettings } from "@api/Settings";
 import { Devs } from "@utils/constants";
+import { t } from "@utils/esharqI18n";
 import definePlugin, { OptionType } from "@utils/types";
 import type { User } from "@vencord/discord-types";
 import { RTCConnectionStore, showToast } from "@webpack/common";
@@ -18,40 +19,40 @@ import managedStyle from "./styles.css?managed";
 export const settings = definePluginSettings({
     userPing: {
         type: OptionType.SELECT,
-        description: "Ping next to people in voice",
+        description: t("عرض البنق بجانب الأشخاص في الروم الصوتي", "Ping next to people in voice"),
         options: [
-            { label: "Number", value: "number", default: true },
-            { label: "Icon", value: "icon" },
-            { label: "Off", value: "off" }
+            { label: t("أرقام", "Number"), value: "number", default: true },
+            { label: t("أيقونة", "Icon"), value: "icon" },
+            { label: t("إيقاف", "Off"), value: "off" }
         ]
     },
     onlyHighPing: {
         type: OptionType.BOOLEAN,
-        description: "Only show it when the ping is high",
+        description: t("إظهار البنق فقط عندما يكون مرتفعاً", "Only show it when the ping is high"),
         default: false
     },
     alerts: {
         type: OptionType.BOOLEAN,
-        description: "Warn me when my connection gets bad",
+        description: t("تنبيهي عند ضعف الاتصال أو ارتفاع البنق", "Warn me when my connection gets bad"),
         default: true
     },
     highPing: {
         type: OptionType.SLIDER,
-        description: "High ping (ms)",
+        description: t("البنق المرتفع (ملي ثانية)", "High ping (ms)"),
         markers: [60, 80, 100, 120, 150, 200],
         default: 120,
         stickToMarkers: true
     },
     badPing: {
         type: OptionType.SLIDER,
-        description: "Bad ping (ms)",
+        description: t("البنق السيء (ملي ثانية)", "Bad ping (ms)"),
         markers: [150, 200, 250, 300, 400],
         default: 250,
         stickToMarkers: true
     },
     badLoss: {
         type: OptionType.SLIDER,
-        description: "Bad packet loss (%)",
+        description: t("فقدان الحزم السيء (%)", "Bad packet loss (%)"),
         markers: [1, 2, 5, 10, 20],
         default: 5,
         stickToMarkers: true
@@ -82,7 +83,9 @@ function checkConnection() {
 
     lastAlert = now;
     showToast({
-        text: ping >= badPing ? `High Ping: ${Math.round(ping)} ms` : `Packet Loss: ${Math.round(loss)}%`,
+        text: ping >= badPing
+            ? t(`بنق مرتفع: ${Math.round(ping)} ملي ثانية`, `High Ping: ${Math.round(ping)} ms`)
+            : t(`فقدان الحزم: ${Math.round(loss)}%`, `Packet Loss: ${Math.round(loss)}%`),
         icon: SignalIcon,
         iconColor: "var(--text-feedback-critical)"
     });
@@ -90,8 +93,9 @@ function checkConnection() {
 
 export default definePlugin({
     name: "VoicePing",
-    description: "Shows everyone's ping in voice with details",
-    authors: [Devs.Nays],
+    isFan: true,
+    description: t("عرض بنق وتفاصيل اتصال جميع المتواجدين في الروم الصوتي", "Shows everyone's ping in voice with details"),
+    authors: [Devs.FAN, Devs.Nays],
     tags: ["Voice", "Utility"],
     settings,
     managedStyle,

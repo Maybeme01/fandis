@@ -1,0 +1,30 @@
+/*
+ * FanCord — GameFocus (وضع اللعب)
+ * يخفي كل القوائم ويُبقي الشات + الروم الصوتي فقط، ويوقف الحركات.
+ */
+
+/* إيقاف كل الحركات والانتقالات — أقل استهلاك GPU/CPU */
+body.fc-gf-calm *,
+body.fc-gf-calm *::before,
+body.fc-gf-calm *::after {
+    animation: none !important;
+    transition: none !important;
+    scroll-behavior: auto !important;
+}
+
+/* إخفاء قوائم السيرفرات + القنوات + الأعضاء + الطبقات المنبثقة (إيموجي، قوائم، …) */
+body.fc-gf-lists #app-mount nav,
+body.fc-gf-lists #app-mount [class*="sidebar"],
+body.fc-gf-lists #app-mount [class*="members"],
+body.fc-gf-lists #app-mount [class*="popout"],
+body.fc-gf-lists #app-mount [class*="contextMenu"],
+body.fc-gf-lists #app-mount [class*="autocomplete"],
+body.fc-gf-lists #app-mount [class*="emojiPicker"],
+body.fc-gf-lists #app-mount [class*="gifPicker"] {
+    display: none !important;
+}
+
+/* إخفاء شريط البحث والزر الإضافي أعلى الشات لإخفاء أكثر */
+body.fc-gf-lists #app-mount [class*="search"] {
+    display: none !important;
+}

@@ -443,10 +443,23 @@ function saveFilters() {
     } catch {}
 }
 
-function saveLogs() {
+let saveLogsTimer: ReturnType<typeof setTimeout> | null = null;
+
+function flushLogs() {
+    if (saveLogsTimer) {
+        clearTimeout(saveLogsTimer);
+        saveLogsTimer = null;
+    }
     try {
         localStorage.setItem("fancord_voice_logs_v6", JSON.stringify(logs.slice(-200)));
     } catch {}
+}
+
+function saveLogs() {
+    // Voice-state bursts (mass joins/leaves) would otherwise stringify the
+    // whole log array synchronously on the main thread per event.
+    if (saveLogsTimer) return;
+    saveLogsTimer = setTimeout(flushLogs, 400);
 }
 
 function loadLogs() {
@@ -1214,7 +1227,7 @@ function setupNativePanel(forceRebuild = false) {
         <!-- قسم عرض السجلات -->
         <div class="fcvl-body" id="fcvl-logs-view" style="display: ${currentTab === "logs" ? "flex" : "none"};">
             <div class="fcvl-search-bar">
-                <input type="text" class="fcvl-search-input" id="fcvl-search-input" placeholder="${t.searchPlaceholder}" value="${searchQuery}">
+                <input type="text" class="fcvl-search-input" id="fcvl-search-input" placeholder="${t.searchPlaceholder}" value="${escapeHtml(searchQuery)}">
                 <div class="fcvl-quick-filters">
                     <button class="fcvl-filter-pill ${eventTypeFilter === "ALL" ? "active" : ""}" data-filter-type="ALL">${t.filterAll}</button>
                     <button class="fcvl-filter-pill ${eventTypeFilter === "JOIN" ? "active" : ""}" data-filter-type="JOIN">${t.filterJoin}</button>
@@ -1948,6 +1961,7 @@ export default definePlugin({
 
         this.beforeUnloadHandler = () => {
             saveFilters();
+            flushLogs();
         };
         window.addEventListener("beforeunload", this.beforeUnloadHandler);
     },
@@ -1958,6 +1972,7 @@ export default definePlugin({
             this.beforeUnloadHandler = null;
         }
         saveFilters();
+        flushLogs();
 
         if (this.keyHandler) {
             window.removeEventListener("keydown", this.keyHandler);

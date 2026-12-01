@@ -8,6 +8,7 @@ import ErrorBoundary from "@components/ErrorBoundary";
 import { Heading } from "@components/Heading";
 import { Text } from "@components/Text";
 import { classNameFactory } from "@utils/css";
+import { t } from "@utils/esharqI18n";
 import { classes } from "@utils/misc";
 import type { RenderModalProps } from "@vencord/discord-types";
 import { findComponentByCodeLazy, findStoreLazy } from "@webpack";
@@ -28,7 +29,11 @@ const SpeakingStore = findStoreLazy("SpeakingStore");
 type Level = "good" | "okay" | "poor";
 
 const icons: Record<Level, ComponentType<any>> = { good: FineIcon, okay: AverageIcon, poor: BadIcon };
-const titles: Record<Level, string> = { good: "Good connection", okay: "Unstable connection", poor: "Poor connection" };
+const getTitles = (): Record<Level, string> => ({
+    good: t("اتصال ممتاز", "Good connection"),
+    okay: t("اتصال غير مستقر", "Unstable connection"),
+    poor: t("اتصال ضعيف", "Poor connection")
+});
 
 export function pingLevel(ping: number): Level {
     const { highPing, badPing } = settings.store;
@@ -77,16 +82,16 @@ function Focus({ peer, name, me, lossIn }: { peer: Peer; name: string; me: boole
 
     const stats: [string, string | undefined][] = me
         ? [
-            ["Average", ms(RTCConnectionStore.getAveragePing())],
-            ["Loss out", pct(peer.loss)],
-            ["Loss in", pct(lossIn)],
-            ["Server", RTCConnectionStore.getHostname().split(".")[0]]
+            [t("المتوسط", "Average"), ms(RTCConnectionStore.getAveragePing())],
+            [t("فقدان الإرسال", "Loss out"), pct(peer.loss)],
+            [t("فقدان الاستقبال", "Loss in"), pct(lossIn)],
+            [t("السيرفر", "Server"), RTCConnectionStore.getHostname().split(".")[0]]
         ]
         : [
-            ["Loss", pct(peer.loss)],
-            ["Choppy", pct(peer.choppy)],
-            ["Jitter", ms(peer.jitter)],
-            ["Delay", ms(peer.delay)]
+            [t("فقدان الحزم", "Loss"), pct(peer.loss)],
+            [t("التقطيع", "Choppy"), pct(peer.choppy)],
+            [t("التذبذب", "Jitter"), ms(peer.jitter)],
+            [t("التأخير", "Delay"), ms(peer.delay)]
         ];
 
     return (
@@ -95,11 +100,11 @@ function Focus({ peer, name, me, lossIn }: { peer: Peer; name: string; me: boole
                 <div className={cl("focus-ping")}>
                     <Signal level={level} size="md" />
                     <Text size="xxl" weight="bold" className={cl(level)}>{peer.ping ?? "–"}</Text>
-                    <Text size="sm" weight="semibold" className={cl("muted")}>ms</Text>
+                    <Text size="sm" weight="semibold" className={cl("muted")}>{t("م.ث", "ms")}</Text>
                 </div>
                 <div className={cl("focus-title")}>
                     <Text size="md" weight="semibold" className={classes(cl("strong"), cl("ellipsis"))}>{name}</Text>
-                    <Text size="sm" className={cl("muted")}>{titles[level]}</Text>
+                    <Text size="sm" className={cl("muted")}>{getTitles()[level]}</Text>
                 </div>
             </div>
             <PingGraph points={peer.pings} />
@@ -128,7 +133,7 @@ function PeerRow({ peer, name, selected, onSelect }: { peer: Peer; name: string;
                 className={classes(speaking && cl("speaking"))}
             />
             <Text size="md" weight="medium" className={classes(cl("name"), cl("ellipsis"))}>{name}</Text>
-            {loss !== "good" && <Text size="xs" weight="semibold" className={cl(loss)}>{`${pct(peer.loss)} loss`}</Text>}
+            {loss !== "good" && <Text size="xs" weight="semibold" className={cl(loss)}>{`${pct(peer.loss)} ${t("فقدان", "loss")}`}</Text>}
             {level && (
                 <div className={cl("peer-ping")}>
                     <Signal level={level} />
@@ -151,12 +156,12 @@ function PingModal({ focus, ...props }: RenderModalProps & { focus?: string; }) 
     const current = peers.find(({ peer }) => peer.id === selected) ?? peers[0];
 
     return (
-        <Modal {...props} size="md" title="Ping Details" subtitle={channel?.name}>
+        <Modal {...props} size="md" title={t("تفاصيل البنق والاتصال", "Ping Details")} subtitle={channel?.name}>
             {current
                 ? (
                     <div className={cl("body")}>
                         <Focus {...current} me={current.peer.id === me} lossIn={snapshot.lossIn} />
-                        <Heading tag="h4" className={cl("strong")}>{`In Voice — ${peers.length}`}</Heading>
+                        <Heading tag="h4" className={cl("strong")}>{t(`في الروم الصوتي — ${peers.length}`, `In Voice — ${peers.length}`)}</Heading>
                         <div className={cl("peers")}>
                             {peers.map(({ peer, name }) => (
                                 <PeerRow key={peer.id} peer={peer} name={name} selected={peer === current.peer} onSelect={() => setSelected(peer.id)} />
@@ -164,7 +169,7 @@ function PingModal({ focus, ...props }: RenderModalProps & { focus?: string; }) 
                         </div>
                     </div>
                 )
-                : <Text size="sm" className={classes(cl("muted"), cl("empty"))}>You're not connected to voice.</Text>}
+                : <Text size="sm" className={classes(cl("muted"), cl("empty"))}>{t("لست متصلاً بأي روم صوتي.", "You're not connected to voice.")}</Text>}
         </Modal>
     );
 }
@@ -177,7 +182,7 @@ export const PopoutButton = ErrorBoundary.wrap(({ Button, closePopout }: { Butto
     <div className={cl("popout-button")}>
         <Button
             icon={SignalIcon}
-            text="Ping Details"
+            text={t("تفاصيل البنق", "Ping Details")}
             variant="secondary"
             size="sm"
             fullWidth
@@ -199,7 +204,7 @@ export const UserPing = ErrorBoundary.wrap(({ userId }: { userId: string; }) => 
     if (onlyHighPing && level === "good") return null;
 
     return (
-        <Tooltip text={userPing === "icon" ? `${ping} ms` : null}>
+        <Tooltip text={userPing === "icon" ? `${ping} ${t("م.ث", "ms")}` : null}>
             {tooltipProps => (
                 <Clickable
                     {...tooltipProps}

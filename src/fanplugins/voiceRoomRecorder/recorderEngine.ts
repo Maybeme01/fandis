@@ -19,6 +19,7 @@ interface NativeType {
     getLoopbackDevices?: () => Promise<{ name: string; id: string }[]>;
     startLoopbackCapture?: (targetDevice?: string) => Promise<{ success: boolean; port: number; sampleRate: number; deviceName: string }>;
     stopLoopbackCapture?: () => Promise<boolean>;
+    fetchAvatarBase64?: (url: string) => Promise<string | null>;
 }
 
 const getNative = (): NativeType | undefined => {
@@ -40,8 +41,9 @@ class VoiceRecorderEngine {
 
     private canvas: HTMLCanvasElement | null = null;
     private ctx: CanvasRenderingContext2D | null = null;
-    private animFrameId: number | null = null;
+    private canvasStream: MediaStream | null = null;
     private renderIntervalId: any = null;
+    private stopPromise: Promise<void> | null = null;
 
     private audioCtx: AudioContext | null = null;
     private audioDest: MediaStreamAudioDestinationNode | null = null;
@@ -49,6 +51,7 @@ class VoiceRecorderEngine {
     private systemStreams: MediaStream[] = [];
     private loopbackAbortController: AbortController | null = null;
     private loopbackScriptNode: ScriptProcessorNode | null = null;
+    private silenceSource: ConstantSourceNode | null = null;
 
     private mediaRecorder: MediaRecorder | null = null;
     private recordedChunks: BlobPart[] = [];
@@ -67,7 +70,7 @@ class VoiceRecorderEngine {
     public static async getAudioInputDevices(): Promise<{ deviceId: string; label: string }[]> {
         try {
             const discordInputs = (MediaEngineStore as any)?.getInputDevices?.() || {};
-            const devices = await navigator.mediaDevices.enumerateDevices();
+            const devices = await navigator.mediaDevices.enumerateDevices().catch(() => []);
             const list: { deviceId: string; label: string }[] = [];
             const seen = new Set<string>();
 
@@ -118,7 +121,7 @@ class VoiceRecorderEngine {
         // 2. Fallback to Discord MediaEngine output devices
         try {
             const discordOutputs = (MediaEngineStore as any)?.getOutputDevices?.() || {};
-            const devices = await navigator.mediaDevices.enumerateDevices();
+            const devices = await navigator.mediaDevices.enumerateDevices().catch(() => []);
 
             for (const [id, dev] of Object.entries(discordOutputs as Record<string, any>)) {
                 const name = dev.name || id;
@@ -276,6 +279,9 @@ class VoiceRecorderEngine {
 
     public async start(channelId?: string): Promise<boolean> {
         if (this.recording) return true;
+        if (this.stopPromise) {
+            await this.stopPromise;
+        }
 
         const targetChannelId = channelId || SelectedChannelStore.getVoiceChannelId();
         if (!targetChannelId) {
@@ -290,25 +296,54 @@ class VoiceRecorderEngine {
         this.paused = false;
         this.recordedChunks = [];
 
-        // 1. Setup Canvas (1280x720 30FPS)
-        if (!this.canvas) {
-            this.canvas = document.createElement("canvas");
-            this.canvas.width = 1280;
-            this.canvas.height = 720;
-            this.ctx = this.canvas.getContext("2d");
+        // 1. Setup Canvas (1280x720 30FPS) - Fresh canvas per recording session
+        this.canvas = document.createElement("canvas");
+        this.canvas.width = 1280;
+        this.canvas.height = 720;
+        this.ctx = this.canvas.getContext("2d");
+
+        // Draw initial frame immediately
+        if (this.ctx) {
+            const initialData: RoomRenderData = {
+                channelName: this.channelName,
+                guildName: this.guildName,
+                durationSeconds: 0,
+                participants: this.getParticipants()
+            };
+            drawRoomToCanvas(this.ctx, this.canvas.width, this.canvas.height, initialData);
         }
 
         // 2. Setup Audio Engine & Mixing
         const mixedAudioTracks: MediaStreamTrack[] = [];
         try {
-            this.audioCtx = new AudioContext({ sampleRate: 48000 });
-            if (this.audioCtx.state === "suspended") {
-                try {
-                    await this.audioCtx.resume();
-                } catch {}
+            const AudioContextClass = window.AudioContext || (window as any).webkitAudioContext;
+            if (!this.audioCtx || this.audioCtx.state === "closed") {
+                this.audioCtx = new AudioContextClass();
             }
+
+            if (this.audioCtx.state === "suspended") {
+                await this.audioCtx.resume().catch(() => {});
+            }
+
+            // User interaction listener to resume AudioContext if suspended
+            const ensureAudioRunning = () => {
+                if (this.audioCtx && this.audioCtx.state === "suspended") {
+                    void this.audioCtx.resume();
+                }
+            };
+            window.addEventListener("click", ensureAudioRunning, { once: true, passive: true });
+            window.addEventListener("keydown", ensureAudioRunning, { once: true, passive: true });
+
             this.audioDest = this.audioCtx.createMediaStreamDestination();
             const dest = this.audioDest;
+
+            // Continuous silent source keeping Web Audio clock active even in background
+            try {
+                this.silenceSource = this.audioCtx.createConstantSource();
+                this.silenceSource.offset.value = 0;
+                this.silenceSource.connect(dest);
+                this.silenceSource.start();
+            } catch {}
 
             // A. Capture Microphone (Smart Sync with Discord)
             if (settings.store.recordMic) {
@@ -321,7 +356,7 @@ class VoiceRecorderEngine {
                     let targetDeviceId: string | undefined;
 
                     try {
-                        const devices = await navigator.mediaDevices.enumerateDevices();
+                        const devices = await navigator.mediaDevices.enumerateDevices().catch(() => []);
                         const audioInputs = devices.filter(d => d.kind === "audioinput");
 
                         if (chosenMic && chosenMic !== "auto" && chosenMic !== "default") {
@@ -362,7 +397,7 @@ class VoiceRecorderEngine {
                 }
             }
 
-            // B. Capture Room Participants Audio via Windows WASAPI Loopback (SteelSeries Sonar / Voicemeeter / Default Playback)
+            // B. Capture Room Participants Audio via Windows WASAPI Loopback (Voicemeeter / SteelSeries / Default)
             if (settings.store.recordSystemAudio) {
                 const native = getNative();
                 const chosenRoomDevice = settings.store.roomAudioDeviceId;
@@ -382,27 +417,25 @@ class VoiceRecorderEngine {
                     } catch {}
                 }
 
-                // If user selected auto, OR if user mistakenly selected the mic device name as the room device:
+                // If user selected auto, OR if user mistakenly selected mic device as room device:
                 if (!chosenRoomDevice || chosenRoomDevice === "auto" || (activeInputName && chosenRoomDevice === activeInputName)) {
-                    // Smart Auto: match Discord's active output device
-                    if (activeOutputId !== "default") {
+                    if (activeOutputId !== "default" && activeOutputName) {
+                        // User has a specific output in Discord (e.g. SteelSeries Sonar - Chat, VoiceMeeter Aux Input)
                         const matched = nativeDevs.find(d =>
                             d.id === activeOutputId ||
-                            (activeOutputName && d.name.toLowerCase() === activeOutputName.toLowerCase()) ||
-                            (activeOutputName && (
-                                d.name.toLowerCase().includes(activeOutputName.toLowerCase()) ||
-                                activeOutputName.toLowerCase().includes(d.name.toLowerCase())
-                            ))
+                            d.name.toLowerCase() === activeOutputName.toLowerCase() ||
+                            d.name.toLowerCase().includes(activeOutputName.toLowerCase()) ||
+                            activeOutputName.toLowerCase().includes(d.name.toLowerCase())
                         );
                         targetDeviceArg = matched ? matched.id : (activeOutputName || activeOutputId);
                     } else {
-                        // Discord output set to "Default". On Windows, voice communications preferentially route to "communications" endpoint!
-                        targetDeviceArg = "communications";
+                        // Discord output set to "Default". On Windows, capture default playback device!
+                        targetDeviceArg = "";
                     }
-                } else if (chosenRoomDevice === "communications") {
-                    targetDeviceArg = "communications";
                 } else if (chosenRoomDevice === "default" || chosenRoomDevice === "loopback") {
                     targetDeviceArg = "";
+                } else if (chosenRoomDevice === "communications") {
+                    targetDeviceArg = "communications";
                 } else {
                     const matched = nativeDevs.find(d =>
                         d.id === chosenRoomDevice ||
@@ -419,7 +452,7 @@ class VoiceRecorderEngine {
                         const res = await native.startLoopbackCapture(targetDeviceArg);
                         if (res?.success && res.port && this.audioCtx) {
                             loopbackActive = true;
-                            this.startLoopbackAudioPipeline(res.port, dest);
+                            this.startLoopbackAudioPipeline(res.port, res.sampleRate || 48000, dest);
                         }
                     } catch (err) {
                         console.warn("[VoiceRoomRecorder] Native loopback start failed:", err);
@@ -437,40 +470,35 @@ class VoiceRecorderEngine {
             console.error("[VoiceRoomRecorder] Audio initialization error:", err);
         }
 
-        // Ensure AudioContext is running
-        if (this.audioCtx && this.audioCtx.state === "suspended") {
-            await this.audioCtx.resume().catch(() => {});
-        }
-
-        // 3. Draw initial frame to canvas
-        if (this.ctx && this.canvas) {
-            const initialData: RoomRenderData = {
-                channelName: this.channelName,
-                guildName: this.guildName,
-                durationSeconds: 0,
-                participants: this.getParticipants()
-            };
-            drawRoomToCanvas(this.ctx, this.canvas.width, this.canvas.height, initialData);
-        }
-
-        const canvasStream = this.canvas.captureStream(30);
-        const combinedStream = new MediaStream([
-            ...canvasStream.getVideoTracks(),
+        // 3. Setup Video & Combined MediaStream
+        this.canvasStream = this.canvas.captureStream(30);
+        const combinedTracks: MediaStreamTrack[] = [
+            ...this.canvasStream.getVideoTracks(),
             ...mixedAudioTracks
-        ]);
+        ];
+        const combinedStream = new MediaStream(combinedTracks);
 
-        // 4. Setup MediaRecorder
-        const mimeType = MediaRecorder.isTypeSupported("video/webm;codecs=vp9,opus")
-            ? "video/webm;codecs=vp9,opus"
-            : MediaRecorder.isTypeSupported("video/webm;codecs=vp8,opus")
-            ? "video/webm;codecs=vp8,opus"
-            : "video/webm";
+        // 4. Setup MediaRecorder with Supported MimeType
+        const mimeTypes = [
+            "video/webm;codecs=vp9,opus",
+            "video/webm;codecs=vp8,opus",
+            "video/webm;codecs=h264,opus",
+            "video/webm",
+            "video/mp4"
+        ];
+        let supportedMime = "";
+        for (const m of mimeTypes) {
+            if (MediaRecorder.isTypeSupported(m)) {
+                supportedMime = m;
+                break;
+            }
+        }
 
         try {
-            this.mediaRecorder = new MediaRecorder(combinedStream, {
-                mimeType,
-                videoBitsPerSecond: 2_500_000
-            });
+            this.mediaRecorder = new MediaRecorder(
+                combinedStream,
+                supportedMime ? { mimeType: supportedMime, videoBitsPerSecond: 2_500_000 } : undefined
+            );
         } catch {
             this.mediaRecorder = new MediaRecorder(combinedStream);
         }
@@ -481,8 +509,10 @@ class VoiceRecorderEngine {
             }
         };
 
-        this.mediaRecorder.onstop = () => {
-            void this.handleSaveRecording();
+        this.mediaRecorder.onerror = err => {
+            console.error("[VoiceRoomRecorder] MediaRecorder error:", err);
+            showToast({ text: "حدث خطأ أثناء تسجيل الفيديو", variant: "critical" });
+            void this.stop();
         };
 
         this.mediaRecorder.start(1000);
@@ -496,13 +526,24 @@ class VoiceRecorderEngine {
         return true;
     }
 
-    private startLoopbackAudioPipeline(port: number, dest: MediaStreamAudioDestinationNode) {
+    private startLoopbackAudioPipeline(
+        port: number,
+        deviceSampleRate: number,
+        dest: MediaStreamAudioDestinationNode
+    ) {
         if (!this.audioCtx) return;
 
-        const RING_SIZE = 48000 * 2 * 2; // 2 seconds stereo Float32 ring buffer
-        const ringBuffer = new Float32Array(RING_SIZE);
-        let writeIdx = 0;
-        let readIdx = 0;
+        const ctxSampleRate = this.audioCtx.sampleRate || 48000;
+        const resampleRatio = deviceSampleRate / ctxSampleRate;
+
+        // Circular buffer storing 4 seconds of stereo frames at device sample rate
+        const RING_FRAMES = Math.max(96000, deviceSampleRate * 4);
+        const ringL = new Float32Array(RING_FRAMES);
+        const ringR = new Float32Array(RING_FRAMES);
+        let writeHead = 0;
+        let readPos = 0.0;
+        let availableFrames = 0;
+        let isPlaying = false;
 
         this.loopbackAbortController = new AbortController();
         const { signal } = this.loopbackAbortController;
@@ -528,21 +569,41 @@ class VoiceRecorderEngine {
                         remainder = new Uint8Array(0);
                     }
 
-                    const unaligned = chunk.length % 4;
+                    // Each stereo frame is 2 Float32 samples = 8 bytes
+                    const unaligned = chunk.length % 8;
                     if (unaligned > 0) {
                         remainder = chunk.slice(chunk.length - unaligned);
                         chunk = chunk.subarray(0, chunk.length - unaligned);
                     }
 
-                    if (chunk.length >= 4) {
-                        // Ensure 4-byte buffer alignment to avoid RangeError in Float32Array
+                    if (chunk.length >= 8) {
                         const floats = (chunk.byteOffset % 4 === 0)
                             ? new Float32Array(chunk.buffer, chunk.byteOffset, chunk.byteLength / 4)
                             : new Float32Array(chunk.slice().buffer, 0, chunk.byteLength / 4);
 
-                        for (let i = 0; i < floats.length; i++) {
-                            ringBuffer[writeIdx] = floats[i];
-                            writeIdx = (writeIdx + 1) % RING_SIZE;
+                        const frameCount = Math.floor(floats.length / 2);
+                        for (let f = 0; f < frameCount; f++) {
+                            let l = floats[f * 2];
+                            let r = floats[f * 2 + 1];
+
+                            // Soft-clamp / sanitize to eliminate digital clipping buzz
+                            if (!Number.isFinite(l)) l = 0;
+                            else if (l > 1.0) l = 1.0;
+                            else if (l < -1.0) l = -1.0;
+
+                            if (!Number.isFinite(r)) r = 0;
+                            else if (r > 1.0) r = 1.0;
+                            else if (r < -1.0) r = -1.0;
+
+                            ringL[writeHead] = l;
+                            ringR[writeHead] = r;
+                            writeHead = (writeHead + 1) % RING_FRAMES;
+
+                            if (availableFrames < RING_FRAMES) {
+                                availableFrames++;
+                            } else {
+                                readPos = (readPos + 1) % RING_FRAMES;
+                            }
                         }
                     }
                 }
@@ -555,38 +616,84 @@ class VoiceRecorderEngine {
         const scriptNode = this.audioCtx.createScriptProcessor(2048, 2, 2);
         this.loopbackScriptNode = scriptNode;
 
+        const TARGET_BUFFER_FRAMES = Math.floor(deviceSampleRate * 0.15); // ~150ms pre-roll
+        const MAX_BUFFER_FRAMES = Math.floor(deviceSampleRate * 0.50); // ~500ms max
+
         scriptNode.onaudioprocess = (e: AudioProcessingEvent) => {
             const outL = e.outputBuffer.getChannelData(0);
             const outR = e.outputBuffer.getChannelData(1);
+            const neededOut = outL.length; // 2048 output frames
 
-            for (let i = 0; i < outL.length; i++) {
-                if (readIdx !== writeIdx) {
-                    outL[i] = ringBuffer[readIdx];
-                    readIdx = (readIdx + 1) % RING_SIZE;
-
-                    if (readIdx !== writeIdx) {
-                        outR[i] = ringBuffer[readIdx];
-                        readIdx = (readIdx + 1) % RING_SIZE;
-                    } else {
-                        outR[i] = 0;
-                    }
+            // 1. Initial pre-roll buffering
+            if (!isPlaying) {
+                if (availableFrames >= TARGET_BUFFER_FRAMES) {
+                    isPlaying = true;
+                    readPos = (writeHead - availableFrames + RING_FRAMES) % RING_FRAMES;
                 } else {
+                    outL.fill(0);
+                    outR.fill(0);
+                    return;
+                }
+            }
+
+            // 2. Overrun protection (drop excess if accumulated > 500ms)
+            if (availableFrames > MAX_BUFFER_FRAMES) {
+                const drop = availableFrames - TARGET_BUFFER_FRAMES;
+                readPos = (readPos + drop) % RING_FRAMES;
+                availableFrames = TARGET_BUFFER_FRAMES;
+            }
+
+            // 3. Proportional clock drift control (adjust speed ±1.5% to maintain 150ms buffer)
+            const diff = availableFrames - TARGET_BUFFER_FRAMES;
+            const speedFactor = 1.0 + Math.max(-0.015, Math.min(0.015, (diff / TARGET_BUFFER_FRAMES) * 0.02));
+            const speed = resampleRatio * speedFactor;
+            const neededFrames = neededOut * speed;
+
+            // 4. Underrun handling with smooth fade-out (prevents chopping / clicking)
+            if (availableFrames < neededFrames) {
+                const canRead = Math.max(0, Math.min(neededOut, Math.floor(availableFrames / speed)));
+                for (let i = 0; i < canRead; i++) {
+                    const pos = readPos;
+                    const idx0 = Math.floor(pos) % RING_FRAMES;
+                    const idx1 = (idx0 + 1) % RING_FRAMES;
+                    const frac = pos - Math.floor(pos);
+                    const fade = canRead > 0 ? 1.0 - (i / canRead) : 0;
+
+                    outL[i] = (ringL[idx0] * (1 - frac) + ringL[idx1] * frac) * fade;
+                    outR[i] = (ringR[idx0] * (1 - frac) + ringR[idx1] * frac) * fade;
+
+                    readPos = (readPos + speed) % RING_FRAMES;
+                }
+                for (let i = canRead; i < neededOut; i++) {
                     outL[i] = 0;
                     outR[i] = 0;
                 }
+                availableFrames = 0;
+                isPlaying = false; // Gracefully pause and re-buffer
+                return;
             }
+
+            // 5. Continuous unbroken playback
+            for (let i = 0; i < neededOut; i++) {
+                const pos = readPos;
+                const idx0 = Math.floor(pos) % RING_FRAMES;
+                const idx1 = (idx0 + 1) % RING_FRAMES;
+                const frac = pos - Math.floor(pos);
+
+                outL[i] = ringL[idx0] * (1 - frac) + ringL[idx1] * frac;
+                outR[i] = ringR[idx0] * (1 - frac) + ringR[idx1] * frac;
+
+                readPos = (readPos + speed) % RING_FRAMES;
+            }
+
+            availableFrames -= neededFrames;
+            if (availableFrames < 0) availableFrames = 0;
         };
 
         const roomGain = this.audioCtx.createGain();
         roomGain.gain.value = 1.0;
         scriptNode.connect(roomGain);
         roomGain.connect(dest);
-
-        // Silent connect to hardware destination to keep clock active
-        const silentTap = this.audioCtx.createGain();
-        silentTap.gain.value = 0;
-        scriptNode.connect(silentTap);
-        silentTap.connect(this.audioCtx.destination);
     }
 
     private async setupDesktopFallbackAudio(dest: MediaStreamAudioDestinationNode) {
@@ -692,84 +799,129 @@ class VoiceRecorderEngine {
 
     public async stop(): Promise<void> {
         if (!this.recording) return;
+        if (this.stopPromise) return this.stopPromise;
 
         this.recording = false;
         this.paused = false;
 
-        if (this.renderIntervalId) {
-            clearInterval(this.renderIntervalId);
-            this.renderIntervalId = null;
-        }
-        if (this.animFrameId) {
-            cancelAnimationFrame(this.animFrameId);
-            this.animFrameId = null;
-        }
-
-        if (this.mediaRecorder && this.mediaRecorder.state !== "inactive") {
-            this.mediaRecorder.stop();
-        }
-
-        // Clean up loopback pipeline
-        if (this.loopbackAbortController) {
-            try { this.loopbackAbortController.abort(); } catch {}
-            this.loopbackAbortController = null;
-        }
-        if (this.loopbackScriptNode) {
-            try { this.loopbackScriptNode.disconnect(); } catch {}
-            this.loopbackScriptNode = null;
-        }
-
-        const native = getNative();
-        if (native?.stopLoopbackCapture) {
-            try { void native.stopLoopbackCapture(); } catch {}
-        }
-
-        for (const stream of this.systemStreams) {
-            for (const track of stream.getTracks()) {
-                try {
-                    track.stop();
-                } catch {
-                    // ignore
-                }
-            }
-        }
-        this.systemStreams = [];
-
-        if (this.micStream) {
-            for (const track of this.micStream.getTracks()) {
-                try {
-                    track.stop();
-                } catch {
-                    // ignore
-                }
-            }
-            this.micStream = null;
-        }
-
-        if (this.audioCtx && this.audioCtx.state !== "closed") {
-            await this.audioCtx.close().catch(() => {});
-            this.audioCtx = null;
-        }
-
-        this.audioDest = null;
-        this.speakingUsers.clear();
-        this.emitChange();
-    }
-
-    private async handleSaveRecording() {
-        if (!this.recordedChunks.length) return;
-
-        const blob = new Blob(this.recordedChunks, { type: "video/webm" });
-        const arrayBuffer = await blob.arrayBuffer();
-        const buffer = new Uint8Array(arrayBuffer);
-
+        const duration = this.getDuration();
         const now = new Date();
         const pad = (n: number) => n.toString().padStart(2, "0");
         const dateStr = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}_${pad(now.getHours())}-${pad(now.getMinutes())}-${pad(now.getSeconds())}`;
         const cleanName = (this.channelName || "Room").replace(/[^a-zA-Z0-9_\u0600-\u06FF-]/g, "_");
         const fileName = `FanCord_Voice_${cleanName}_${dateStr}.webm`;
 
+        this.activeChannelId = null;
+
+        if (this.renderIntervalId) {
+            clearInterval(this.renderIntervalId);
+            this.renderIntervalId = null;
+        }
+
+        this.stopPromise = new Promise<void>(resolve => {
+            const finishCleanup = async () => {
+                // Clean up loopback pipeline
+                if (this.loopbackAbortController) {
+                    try { this.loopbackAbortController.abort(); } catch {}
+                    this.loopbackAbortController = null;
+                }
+                if (this.loopbackScriptNode) {
+                    try { this.loopbackScriptNode.disconnect(); } catch {}
+                    this.loopbackScriptNode = null;
+                }
+
+                if (this.silenceSource) {
+                    try { this.silenceSource.stop(); } catch {}
+                    try { this.silenceSource.disconnect(); } catch {}
+                    this.silenceSource = null;
+                }
+
+                const native = getNative();
+                if (native?.stopLoopbackCapture) {
+                    try { void native.stopLoopbackCapture(); } catch {}
+                }
+
+                if (this.canvasStream) {
+                    for (const track of this.canvasStream.getTracks()) {
+                        try { track.stop(); } catch {}
+                    }
+                    this.canvasStream = null;
+                }
+
+                for (const stream of this.systemStreams) {
+                    for (const track of stream.getTracks()) {
+                        try { track.stop(); } catch {}
+                    }
+                }
+                this.systemStreams = [];
+
+                if (this.micStream) {
+                    for (const track of this.micStream.getTracks()) {
+                        try { track.stop(); } catch {}
+                    }
+                    this.micStream = null;
+                }
+
+                if (this.audioCtx && this.audioCtx.state !== "closed") {
+                    await this.audioCtx.close().catch(() => {});
+                    this.audioCtx = null;
+                }
+
+                this.audioDest = null;
+                this.canvas = null;
+                this.ctx = null;
+                this.speakingUsers.clear();
+                this.mediaRecorder = null;
+                this.stopPromise = null;
+                this.emitChange();
+                resolve();
+            };
+
+            if (this.mediaRecorder && this.mediaRecorder.state !== "inactive") {
+                this.mediaRecorder.onstop = async () => {
+                    try {
+                        await this.handleSaveRecording(fileName, duration);
+                    } catch (err) {
+                        console.error("[VoiceRoomRecorder] handleSaveRecording error:", err);
+                    }
+                    await finishCleanup();
+                };
+
+                try {
+                    this.mediaRecorder.requestData();
+                } catch {}
+                try {
+                    this.mediaRecorder.stop();
+                } catch {
+                    void finishCleanup();
+                }
+            } else {
+                void finishCleanup();
+            }
+        });
+
+        return this.stopPromise;
+    }
+
+    private async handleSaveRecording(fileName: string, durationSec: number) {
+        if (!this.recordedChunks.length) return;
+
+        const totalBytes = this.recordedChunks.reduce(
+            (acc, chunk) => acc + (chunk instanceof Blob ? chunk.size : (chunk as any).byteLength || 0),
+            0
+        );
+
+        // Discard trivial false-starts (less than 25KB or duration under 2 seconds)
+        if (totalBytes < 25600 && durationSec < 2) {
+            this.recordedChunks = [];
+            return;
+        }
+
+        const blob = new Blob(this.recordedChunks, { type: "video/webm" });
+        const arrayBuffer = await blob.arrayBuffer();
+        const buffer = new Uint8Array(arrayBuffer);
         const native = getNative();
+
         if (native?.saveRecording) {
             const res = await native.saveRecording(fileName, buffer);
             if (res.success) {
@@ -794,7 +946,6 @@ class VoiceRecorderEngine {
         }
 
         this.recordedChunks = [];
-        this.activeChannelId = null;
     }
 }
 

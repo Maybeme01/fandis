@@ -167,7 +167,9 @@ async function init() {
     await onceReady;
     startAllPlugins(StartAt.WebpackReady);
 
-    syncSettings();
+    // Floating promise — a cloud-sync failure would otherwise surface as an
+    // unhandled rejection with no context.
+    syncSettings().catch(e => PMLogger.error("Settings sync failed", e));
 
     if (!IS_DEV && !IS_WEB && !IS_UPDATER_DISABLED) {
         runUpdateCheck();

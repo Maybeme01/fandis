@@ -188,6 +188,19 @@ function extractUserIdFromDOM(row: Element): string | null {
     return null;
 }
 
+const VOICE_DOM_SEL = "[class*='voiceUser'], [class*='VoiceUser'], .fc-fake-deafen-badge, [data-fake-deafen]";
+
+function nodeTouchesVoice(node: Node): boolean {
+    if (node.nodeType !== Node.ELEMENT_NODE) return false;
+    const el = node as Element;
+    const cls = typeof el.className === "string" ? el.className : "";
+    // Cheap className sniff first — chat messages produce large added subtrees
+    // that would make a blind querySelector costly on every mutation batch.
+    if (!/voice/i.test(cls) && !el.hasAttribute("data-fake-deafen") && !el.classList.contains("fc-fake-deafen-badge"))
+        return false;
+    return !!(el.matches(VOICE_DOM_SEL) || el.querySelector(VOICE_DOM_SEL));
+}
+
 let updateScheduled = false;
 let isUpdatingDOM = false;
 
@@ -864,22 +877,37 @@ export default definePlugin({
         scanAllChannelUsers();
         void syncLocalNativeFaked();
 
-        // Real-time MutationObserver to inject [FAKE] badge instantly whenever DOM changes
+        // Real-time MutationObserver to inject [FAKE] badge instantly whenever DOM changes.
+        // Only mutations touching voice-UI subtrees schedule a rescan — ordinary
+        // chat/scroll churn no longer triggers full-document querySelectorAll.
         if (typeof MutationObserver !== "undefined" && typeof document !== "undefined") {
             const appMount = document.getElementById("app-mount") || document.body;
-            domObserver = new MutationObserver(() => {
-                scheduleVoiceDOMUpdate();
+            domObserver = new MutationObserver(mutations => {
+                for (const m of mutations) {
+                    for (const node of m.addedNodes) {
+                        if (nodeTouchesVoice(node)) { scheduleVoiceDOMUpdate(); return; }
+                    }
+                    for (const node of m.removedNodes) {
+                        if (nodeTouchesVoice(node)) { scheduleVoiceDOMUpdate(); return; }
+                    }
+                }
             });
             domObserver.observe(appMount, { childList: true, subtree: true });
         }
 
+        let domTick = 0;
         domInterval = setInterval(() => {
             const scStore: any = findStore("SelectedChannelStore") ?? SelectedChannelStore;
-            if (!scStore?.getVoiceChannelId?.()) return;
-            scheduleVoiceDOMUpdate();
+            if (!scStore?.getVoiceChannelId?.()) { domTick = 0; return; }
             scanRTPStreams();
             scanAllChannelUsers();
-            void syncLocalNativeFaked();
+            // Full-document DOM rescan + cross-instance file read are the
+            // expensive parts — voice-state flux events and the filtered
+            // observer cover changes in between, so run them every ~12s.
+            if (++domTick % 6 === 0) {
+                scheduleVoiceDOMUpdate();
+                void syncLocalNativeFaked();
+            }
         }, 2000);
     },
 

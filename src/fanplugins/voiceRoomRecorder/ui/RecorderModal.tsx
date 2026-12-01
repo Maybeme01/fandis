@@ -13,11 +13,16 @@ import { RecorderEngine } from "../recorderEngine";
 import { settings } from "../settings";
 
 function formatSeconds(sec: number): string {
-    const m = Math.floor(sec / 60);
-    const s = Math.floor(sec % 60);
-    const mm = m < 10 ? `0${m}` : `${m}`;
-    const ss = s < 10 ? `0${s}` : `${s}`;
-    return `${mm}:${ss}`;
+    const totalSec = Math.max(0, Math.floor(sec));
+    const hours = Math.floor(totalSec / 3600);
+    const m = Math.floor((totalSec % 3600) / 60);
+    const s = totalSec % 60;
+    const pad = (n: number) => (n < 10 ? `0${n}` : `${n}`);
+
+    if (hours > 0) {
+        return `${pad(hours)}:${pad(m)}:${pad(s)}`;
+    }
+    return `${pad(m)}:${pad(s)}`;
 }
 
 export function RecorderModal(props: RenderModalProps) {
@@ -341,11 +346,11 @@ export function RecorderModal(props: RenderModalProps) {
                                 <option value="auto">
                                     {s.autoRoomOption(activeDiscordDevices.outputName)}
                                 </option>
-                                <option value="communications">
-                                    {s.commRoomOption}
-                                </option>
                                 <option value="default">
                                     {s.defaultRoomOption}
+                                </option>
+                                <option value="communications">
+                                    {s.commRoomOption}
                                 </option>
                                 {outputDevices.length > 0 && (
                                     <optgroup label={s.outputGroupLabel}>

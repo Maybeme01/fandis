@@ -146,6 +146,7 @@ function applyCaretPosition() {
 }
 
 let observer: MutationObserver | null = null;
+let observerTarget: Element | null = null;
 let caretFrame = 0;
 
 /**
@@ -164,21 +165,38 @@ function scheduleCaretPosition() {
 
 function startObserver() {
     if (observer || document.visibilityState === "hidden") return;
+    const editor = document.activeElement?.closest("[data-slate-editor]");
+    if (!editor) return;
+    observerTarget = editor;
     observer = new MutationObserver(scheduleCaretPosition);
-    observer.observe(document.body, { childList: true, subtree: true });
+    // Scoped to the editor — observing body+subtree fired on every Discord
+    // DOM change (messages, badges, voice updates) and forced a layout read.
+    observer.observe(editor, { childList: true, subtree: true, characterData: true });
 }
 
 function stopObserver() {
     observer?.disconnect();
     observer = null;
+    observerTarget = null;
     if (caretFrame) { cancelAnimationFrame(caretFrame); caretFrame = 0; }
+}
+
+function syncObserver() {
+    const editor = document.activeElement?.closest("[data-slate-editor]");
+    if (!editor || document.visibilityState === "hidden") {
+        stopObserver();
+        return;
+    }
+    if (observer && observerTarget === editor) return;
+    stopObserver();
+    startObserver();
 }
 
 function handleVisibilityChange() {
     if (document.visibilityState === "hidden") {
         stopObserver();
-    } else if (document.activeElement?.closest("[data-slate-editor]")) {
-        startObserver();
+    } else {
+        syncObserver();
     }
 }
 
@@ -186,7 +204,7 @@ const handlers = {
     sel: () => applyCaretPosition(),
     focus: () => {
         applyCaretPosition();
-        if (document.activeElement?.closest("[data-slate-editor]")) startObserver();
+        syncObserver();
     },
     blur: () => {
         getCaret().style.display = "none";
@@ -195,8 +213,7 @@ const handlers = {
     key: () => applyCaretPosition(),
     click: () => {
         applyCaretPosition();
-        if (document.activeElement?.closest("[data-slate-editor]")) startObserver();
-        else stopObserver();
+        syncObserver();
     },
 };
 
@@ -238,7 +255,7 @@ export default definePlugin({
     start() {
         applyCSS();
         getCaret();
-        if (document.activeElement?.closest("[data-slate-editor]")) startObserver();
+        if (document.activeElement?.closest("[data-slate-editor]")) syncObserver();
         startListeners();
         document.addEventListener("visibilitychange", handleVisibilityChange);
     },

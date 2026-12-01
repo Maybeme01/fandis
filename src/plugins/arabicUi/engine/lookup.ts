@@ -207,6 +207,16 @@ const hashToArabic = new Map<string, string>();
 const englishToArabic = new Map<string, string>();
 const englishLowerToArabic = new Map<string, string>();
 
+// Memoized results of getArabicByEnglish — the lookup chain below runs ~20
+// regex tests per call and is hit for every Discord i18n string and every
+// DOM text node, so misses are cached too (null = no translation).
+const LOOKUP_CACHE_MAX = 10000;
+const lookupCache = new Map<string, string | null>();
+
+function invalidateLookupCache() {
+    lookupCache.clear();
+}
+
 const ALLOW_CHROME_SINGLE = new Set(chromeAllowlist as string[]);
 
 export function clearDiscordLocales() {
@@ -214,9 +224,11 @@ export function clearDiscordLocales() {
     hashToArabic.clear();
     englishToArabic.clear();
     englishLowerToArabic.clear();
+    invalidateLookupCache();
 }
 
 export function registerDiscordPack(pack: DiscordLocalePack) {
+    invalidateLookupCache();
     for (const [plainKey, arabic] of Object.entries(pack)) {
         if (!plainKey || !arabic) continue;
         plainToArabic.set(plainKey, arabic);
@@ -234,6 +246,7 @@ function isSafeEnglishKey(english: string): boolean {
 }
 
 export function registerEnglishPack(pack: DiscordLocalePack) {
+    invalidateLookupCache();
     for (const [english, arabic] of Object.entries(pack)) {
         if (!english || !arabic) continue;
         if (!isSafeEnglishKey(english)) continue;
@@ -1162,6 +1175,16 @@ function forceTranslateByPrefix(english: string): string | undefined {
 
 export function getArabicByEnglish(english: string): string | undefined {
     if (!english) return;
+    const cached = lookupCache.get(english);
+    if (cached !== undefined) return cached ?? undefined;
+
+    const result = getArabicByEnglishUncached(english);
+    if (lookupCache.size >= LOOKUP_CACHE_MAX) lookupCache.clear();
+    lookupCache.set(english, result ?? null);
+    return result;
+}
+
+function getArabicByEnglishUncached(english: string): string | undefined {
     const normQ = normalizeEnglish(english);
     if (QUESTIFY_LOOKUP[normQ]) return QUESTIFY_LOOKUP[normQ];
 
@@ -1200,7 +1223,7 @@ export function getArabicByEnglish(english: string): string | undefined {
             return protectBidi("هذا سيرفرك الجديد اللامع. هنا خطوات تساعدك تبدأ. للمزيد، شوف دليل البدء.");
     }
 
-    const normEarly = normalizeEnglish(english);
+    const normEarly = normQ;
 
     const hit = lookupEnglishExact(english) ?? lookupEnglishExact(normEarly);
     if (hit) return protectBidi(hit);
@@ -1295,13 +1318,24 @@ export function getArabicByEnglish(english: string): string | undefined {
 
 export function translateEnglishResult(value: unknown): unknown {
     if (typeof value === "string") {
-        if (!value.length) return value;
+        // Every lookup key and pattern below is English — a string with no
+        // Latin letters can never produce a translation, so skip the chain.
+        if (!value.length || !/[A-Za-z]/.test(value)) return value;
         return getArabicByEnglish(value) ?? value;
     }
 
-    // intl.format rich-text often returns an array of strings + nodes
-    if (Array.isArray(value))
-        return value.map(v => translateEnglishResult(v));
+    // intl.format rich-text often returns an array of strings + nodes.
+    // Reuse the original array when nothing translated — Discord calls this
+    // constantly and allocating a new array per call is pure churn.
+    if (Array.isArray(value)) {
+        let changed = false;
+        const out = value.map(v => {
+            const r = translateEnglishResult(v);
+            if (r !== v) changed = true;
+            return r;
+        });
+        return changed ? out : value;
+    }
 
     return value;
 }

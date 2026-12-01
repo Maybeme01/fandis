@@ -9,6 +9,7 @@ import { app, desktopCapturer, shell } from "electron";
 import { existsSync } from "fs";
 import { mkdir, stat, writeFile } from "fs/promises";
 import * as http from "http";
+import * as https from "https";
 import * as net from "net";
 import { join } from "path";
 
@@ -30,6 +31,16 @@ export async function getDesktopSourceId(_: unknown): Promise<string> {
     }
 }
 
+export async function openFolder(_: unknown, targetPath?: string): Promise<boolean> {
+    try {
+        const folder = targetPath || await getVideosPath();
+        await shell.openPath(folder);
+        return true;
+    } catch {
+        return false;
+    }
+}
+
 export async function saveRecording(
     _: unknown,
     fileName: string,
@@ -40,18 +51,52 @@ export async function saveRecording(
         const filePath = join(dir, fileName);
         await writeFile(filePath, Buffer.from(buffer));
         return { success: true, filePath };
-    } catch {
+    } catch (err) {
+        console.error("[VoiceRoomRecorder] saveRecording failed:", err);
         return { success: false, filePath: "" };
     }
 }
 
-export async function openFolder(_: unknown, targetPath?: string): Promise<boolean> {
+export async function fetchAvatarBase64(_: unknown, url: string): Promise<string | null> {
     try {
-        const folder = targetPath || await getVideosPath();
-        await shell.openPath(folder);
-        return true;
+        if (!url || typeof url !== "string") return null;
+        const parsed = new URL(url);
+        if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+
+        return new Promise(resolve => {
+            const client = parsed.protocol === "https:" ? https : http;
+            const req = client.get(
+                url,
+                {
+                    headers: {
+                        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) FanCord/1.0",
+                        "Accept": "image/*,*/*;q=0.8"
+                    }
+                },
+                res => {
+                    if (res.statusCode && (res.statusCode < 200 || res.statusCode >= 300)) {
+                        resolve(null);
+                        return;
+                    }
+                    const chunks: Buffer[] = [];
+                    res.on("data", chunk => chunks.push(chunk));
+                    res.on("end", () => {
+                        const buf = Buffer.concat(chunks);
+                        const mime = res.headers["content-type"] || "image/png";
+                        resolve(`data:${mime};base64,${buf.toString("base64")}`);
+                    });
+                }
+            );
+            req.on("error", () => resolve(null));
+            req.setTimeout(5000, () => {
+                try {
+                    req.destroy();
+                } catch {}
+                resolve(null);
+            });
+        });
     } catch {
-        return false;
+        return null;
     }
 }
 
@@ -116,6 +161,7 @@ const activeResponses = new Set<http.ServerResponse>();
 export function stopLoopbackCapture(): boolean {
     if (activeChild) {
         try {
+            activeChild.stdin?.end();
             activeChild.kill();
         } catch {}
         activeChild = null;
@@ -235,13 +281,13 @@ export async function startLoopbackCapture(
                     }
                 });
 
-                // Safety timeout: 6 seconds (to allow virtual audio drivers like VoiceMeeter to initialize)
+                // Safety timeout: 4 seconds
                 setTimeout(() => {
                     if (!resolved) {
                         resolved = true;
                         resolve({ success: Boolean(activeChild), port, sampleRate, deviceName });
                     }
-                }, 6000);
+                }, 4000);
             });
         } catch (err) {
             console.error("[VoiceRoomRecorder] Failed to start loopback server:", err);

@@ -75,11 +75,13 @@ export default ErrorBoundary.wrap(function NotificationComponent(props: Notifica
         }
 
         startRef.current = Date.now();
+        // 50ms is plenty for a progress bar — 10ms forced ~100 React
+        // re-renders per second for the whole lifetime of every toast.
         const intervalId = setInterval(() => {
             const next = Date.now() - startRef.current;
             if (next >= timeout) props.onClose!();
             else setElapsed(next);
-        }, 10);
+        }, 50);
 
         return () => clearInterval(intervalId);
     }, [isHover, props.permanent, timeout]);

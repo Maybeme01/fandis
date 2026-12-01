@@ -9,12 +9,50 @@ import "./style.css";
 import { UserAreaButton, UserAreaRenderProps } from "@api/UserArea";
 import { Devs } from "@utils/constants";
 import definePlugin from "@utils/types";
-import { React, useEffect, useState } from "@webpack/common";
+import { React, SelectedChannelStore, useEffect, useState } from "@webpack/common";
 
 import { RecorderEngine } from "./recorderEngine";
 import { settings } from "./settings";
 import { RecorderIcon } from "./ui/RecorderIcon";
 import { openRecorderModal } from "./ui/RecorderModal";
+
+let autoRecordTimer: any = null;
+
+function handleVoiceChannelChange(channelId?: string | null) {
+    if (autoRecordTimer) {
+        clearTimeout(autoRecordTimer);
+        autoRecordTimer = null;
+    }
+
+    if (!channelId) {
+        // Disconnected from voice channel
+        if (RecorderEngine.isRecording()) {
+            void RecorderEngine.stop();
+        }
+        return;
+    }
+
+    if (!settings.store.autoRecord) return;
+
+    // Give Discord 800ms to establish RTC connection and populate voice stores
+    autoRecordTimer = setTimeout(async () => {
+        autoRecordTimer = null;
+        const currentVoiceId = SelectedChannelStore.getVoiceChannelId();
+        if (currentVoiceId && (currentVoiceId === channelId || !channelId)) {
+            const targetId = currentVoiceId;
+            if (RecorderEngine.isRecording()) {
+                if (RecorderEngine.getActiveChannelId() !== targetId) {
+                    await RecorderEngine.stop();
+                    if (SelectedChannelStore.getVoiceChannelId() === targetId) {
+                        await RecorderEngine.start(targetId);
+                    }
+                }
+            } else {
+                await RecorderEngine.start(targetId);
+            }
+        }
+    }, 800);
+}
 
 function VoiceRecorderUserAreaButton({ iconForeground, hideTooltips, nameplate }: UserAreaRenderProps) {
     const [isRecording, setIsRecording] = useState(() => RecorderEngine.isRecording());
@@ -41,6 +79,7 @@ export default definePlugin({
     name: "VoiceRoomRecorder",
     description: "Records voice channel video and audio in high quality showing members, usernames, avatars, and speaking status, with auto start/stop and saving in Videos/FanCord",
     authors: [Devs.FAN],
+    isFan: true,
     dependencies: ["UserAreaAPI"],
     settings,
 
@@ -49,15 +88,30 @@ export default definePlugin({
         render: VoiceRecorderUserAreaButton
     },
 
+    beforeUnloadHandler: null as (() => void) | null,
+
     start() {
-        window.addEventListener("beforeunload", () => {
+        this.beforeUnloadHandler = () => {
+            if (autoRecordTimer) {
+                clearTimeout(autoRecordTimer);
+                autoRecordTimer = null;
+            }
             if (RecorderEngine.isRecording()) {
                 void RecorderEngine.stop();
             }
-        });
+        };
+        window.addEventListener("beforeunload", this.beforeUnloadHandler);
     },
 
     stop() {
+        if (this.beforeUnloadHandler) {
+            window.removeEventListener("beforeunload", this.beforeUnloadHandler);
+            this.beforeUnloadHandler = null;
+        }
+        if (autoRecordTimer) {
+            clearTimeout(autoRecordTimer);
+            autoRecordTimer = null;
+        }
         if (RecorderEngine.isRecording()) {
             void RecorderEngine.stop();
         }
@@ -65,19 +119,7 @@ export default definePlugin({
 
     flux: {
         VOICE_CHANNEL_SELECT({ channelId }: { channelId?: string | null }) {
-            if (channelId && channelId !== RecorderEngine.getActiveChannelId()) {
-                if (settings.store.autoRecord) {
-                    if (RecorderEngine.isRecording()) {
-                        void RecorderEngine.stop().then(() => {
-                            void RecorderEngine.start(channelId);
-                        });
-                    } else {
-                        void RecorderEngine.start(channelId);
-                    }
-                }
-            } else if (!channelId && RecorderEngine.isRecording()) {
-                void RecorderEngine.stop();
-            }
+            handleVoiceChannelChange(channelId);
         },
 
         SPEAKING({ userId, speakingFlags }: { userId: string; speakingFlags: number }) {

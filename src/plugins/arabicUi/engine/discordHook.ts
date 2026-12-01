@@ -78,6 +78,15 @@ function fillTemplate(template: string, values?: Record<string, any>): string | 
     return ok ? out : null;
 }
 
+const tWrapCache = new WeakMap<Function, Function>();
+
+// intl.format's hashed-descriptor fallback resolves the English text through
+// originalString on EVERY call — memoize per descriptor (objects via WeakMap,
+// string ids via a bounded Map) since descriptors are immutable per message.
+const resolvedMsgCache = new WeakMap<object, string>();
+const resolvedMsgStrCache = new Map<string, string>();
+const RESOLVED_STR_CACHE_MAX = 4000;
+
 function wrapCallable(fn: Function) {
     return function (this: any, ...args: any[]) {
         const result = fn.apply(this, args);
@@ -143,10 +152,25 @@ export function installDiscordHook() {
         }
         // Resolve English when Discord only passes a hashed message descriptor
         if (!defaultMsg && originalString) {
-            try {
-                const resolved = originalString(message);
-                if (typeof resolved === "string") defaultMsg = resolved;
-            } catch { /* ignore */ }
+            const isObj = message !== null && typeof message === "object";
+            const cached = isObj
+                ? resolvedMsgCache.get(message as object)
+                : typeof message === "string" ? resolvedMsgStrCache.get(message) : undefined;
+            if (cached !== undefined) {
+                defaultMsg = cached;
+            } else {
+                try {
+                    const resolved = originalString(message);
+                    if (typeof resolved === "string") {
+                        defaultMsg = resolved;
+                        if (isObj) resolvedMsgCache.set(message as object, resolved);
+                        else if (typeof message === "string") {
+                            if (resolvedMsgStrCache.size >= RESOLVED_STR_CACHE_MAX) resolvedMsgStrCache.clear();
+                            resolvedMsgStrCache.set(message, resolved);
+                        }
+                    }
+                } catch { /* ignore */ }
+            }
         }
 
         if (typeof defaultMsg === "string") {
@@ -173,8 +197,16 @@ export function installDiscordHook() {
         i18n.t = new Proxy(originalT, {
             get(target, prop, receiver) {
                 const val = Reflect.get(target, prop, receiver);
-                if (typeof val === "function")
-                    return wrapCallable(val);
+                if (typeof val === "function") {
+                    // Return a stable wrapper per function — a fresh closure on
+                    // every access breaks memoization and identity checks.
+                    let wrapped = tWrapCache.get(val);
+                    if (!wrapped) {
+                        wrapped = wrapCallable(val);
+                        tWrapCache.set(val, wrapped);
+                    }
+                    return wrapped;
+                }
                 return val;
             },
         });

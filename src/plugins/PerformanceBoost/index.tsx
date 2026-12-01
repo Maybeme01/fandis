@@ -28,6 +28,8 @@ const Native = IS_DISCORD_DESKTOP
     : null;
 
 let active = false;
+let liteActive = false; // الوضع الخفيف الافتراضي — تحسينات الواجهة فقط، بلا تعطيل إضافات
+let stopping = false;   // يمنع revertMode من إعادة تفعيل lite أثناء stop()
 let ready = false; // يصبح true عند CONNECTION_OPEN (أو مهلة احتياطية) — لتجاهل بلاغ الألعاب عند الإقلاع
 let readyFallbackTimer: ReturnType<typeof setTimeout> | null = null; // مهلة احتياطية إن لم يصل CONNECTION_OPEN
 let manualOff = false; // المستخدم أوقفه يدوياً ⇒ يطغى على الكشف التلقائي حتى يُفعّله بنفسه
@@ -266,6 +268,7 @@ function stopLoadMonitor() {
 async function applyMode() {
     if (active) return;
     active = true;
+    liteActive = false; // gameMode يملك التحسينات نفسها — الوضع الخفيف يُعتبر مُستبدَلاً
     notifiedManualOff = false; // أُعيد التفعيل ⇒ نسمح بإعلامٍ جديد لاحقاً إن أُوقف يدوياً مرة أخرى
     applyCss();
     applyRuntimeOpts();
@@ -284,8 +287,32 @@ async function revertMode() {
     removeRuntimeOpts();
     await revertUserSettings();
     if (settings.store.changeProcessPriority) await setPriority("normal");
+    // الخروج من وضع الأداء يعيد الوضع الخفيف إن كان مفعّلاً — الديسكورد يبقى خفيفاً.
+    if (settings.store.liteMode && !stopping) await applyLiteMode();
     refreshButtons();
     notice(t("تم إيقاف وضع الأداء", "Performance mode disabled"), "success");
+}
+
+// ── الوضع الخفيف الافتراضي (liteMode) ──
+// نفس تحسينات gameMode المرئية (CSS + spring + صور كسولة + رسائل مدمجة + إيقاف GIF)
+// لكن بلا تعطيل إضافات وبلا أولويات عمليات وبلا مطالبة عتاد — خفيف للجميع بلا تكلفة.
+async function applyLiteMode() {
+    if (liteActive || active) return;
+    liteActive = true;
+    applyCss();
+    applyRuntimeOpts();
+    await applyUserSettings();
+    refreshButtons();
+}
+
+async function revertLiteMode() {
+    if (!liteActive) return;
+    liteActive = false;
+    if (active) return; // gameMode ما زال يملك التحسينات — لا نعكس تحتها
+    removeCss();
+    removeRuntimeOpts();
+    await revertUserSettings();
+    refreshButtons();
 }
 
 function toggle() {
@@ -328,9 +355,10 @@ function PerfHeaderButton() {
 
 export default definePlugin({
     name: "PerformanceBoost",
-    description: "Game/performance mode: reduces animations, compacts messages, stops GIFs, lowers process priority, cleans cache, and applies runtime speedups (spring skip, lazy images, memory-freeing) — all revertible. (Hardware acceleration requires one-time manual toggle + restart.)",
+    description: "Game/performance mode: reduces animations, compacts messages, stops GIFs, lowers process priority, cleans cache, and applies runtime speedups (spring skip, lazy images, memory-freeing) — all revertible. Lite mode keeps Discord light by default without disabling plugins. (Hardware acceleration requires one-time manual toggle + restart.)",
     authors: [EquicordDevs.LOSTSTR],
     tags: ["Utility"],
+    enabledByDefault: true,
     dependencies: ["HeaderBarAPI"],
     settings,
     headerBarButton: { icon: () => <BoltIcon active={active} />, render: PerfHeaderButton },
@@ -357,19 +385,29 @@ export default definePlugin({
         }
     },
     async start() {
+        stopping = false;
         // نحترم اختيار المستخدم: نُحمِّل علَم الإيقاف اليدوي، ونستعيد حالته اليدوية المحفوظة فقط (gameMode)،
         // ولا نُفعّل تلقائياً من كشف الألعاب عند الإقلاع. الكشف الحيّ يبقى عبر RUNNING_GAMES_CHANGE أثناء الجلسة.
         manualOff = (await DataStore.get<boolean>(MANUAL_OFF_KEY)) ?? false;
         if (settings.store.gameMode) await applyMode();
-        else await revertUserSettings(); // مُعطَّل يبقى مُعطَّلاً + تنظيف أي إعداد عالق من جلسة سابقة
+        else {
+            await revertUserSettings(); // مُعطَّل يبقى مُعطَّلاً + تنظيف أي إعداد عالق من جلسة سابقة
+            // الوضع الخفيف الافتراضي: خفيف بلا تعطيل إضافات (إلا إن أوقفه المستخدم).
+            if (settings.store.liteMode) await applyLiteMode();
+        }
         // نفتح الكشف الحيّ عند CONNECTION_OPEN (انظر flux أعلاه)، مع مهلة احتياطية 15ث إن لم يصل الحدث —
         // فلا يُفعَّل الوضع تلقائياً عند فتح Discord ولعبة شغّالة.
         readyFallbackTimer = setTimeout(markReady, 15000);
         startLoadMonitor(); // مراقب الحمل الاختياري (لا يفعل شيئاً ما دام autoHighLoad مُطفأً)
     },
     stop() {
+        stopping = true;
         stopLoadMonitor();
-        revertMode();
+        // revertMode قد يعيد applyLiteMode في نهايته — ننتظر ثم نعكس lite بعده.
+        void (async () => {
+            await revertMode();
+            await revertLiteMode();
+        })();
         removeRuntimeOpts(); // عكس حركات Spring حتى لو لم يكن الوضع مفعّلاً
         // ننظّف المهلة الاحتياطية ونُعيد ضبط الحالة لإعادة تفعيل نظيفة لاحقاً.
         if (readyFallbackTimer !== null) {

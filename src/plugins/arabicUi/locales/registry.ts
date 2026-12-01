@@ -196,6 +196,7 @@ import VoiceChatUtilities from "./plugins/VoiceChatUtilities.json";
 import VoiceDownload from "./plugins/VoiceDownload.json";
 import VoiceLogger from "./plugins/VoiceLogger.json";
 import VoiceMessages from "./plugins/VoiceMessages.json";
+import VoicePing from "./plugins/VoicePing.json";
 import VoiceRoomRecorder from "./plugins/VoiceRoomRecorder.json";
 import VolumeBooster from "./plugins/VolumeBooster.json";
 import WebContextMenus from "./plugins/WebContextMenus.json";
@@ -405,5 +406,6 @@ export const pluginPacks: Record<string, PluginLocalePack> = {
     "OBS Remote Control": OBSRemoteControl as PluginLocalePack,
     TikTokViewer: TikTokViewer as PluginLocalePack,
     VoiceLogger: VoiceLogger as PluginLocalePack,
+    VoicePing: VoicePing as PluginLocalePack,
     VoiceRoomRecorder: VoiceRoomRecorder as PluginLocalePack,
 };
